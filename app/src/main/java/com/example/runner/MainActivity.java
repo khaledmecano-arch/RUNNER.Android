@@ -1,7 +1,12 @@
 package com.example.runner;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -15,1222 +20,789 @@ import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanResult;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.Location;
+import android.location.LocationManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.ImageButton;
+import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Queue;
 import java.util.UUID;
 
+/**
+ * Independent RUNNER controller.
+ * FE22 command framing mirrors the PLEVO RUNNER protocol: 17-byte padded
+ * payload + Antilost XOR/check byte. No PLEVO account or web API is used.
+ */
 public class MainActivity extends Activity {
 
-    private static final int BLACK = Color.rgb(8, 10, 16);
-    private static final int PANEL = Color.rgb(20, 25, 36);
-    private static final int BLUE = Color.rgb(0, 145, 255);
-    private static final int WHITE = Color.WHITE;
-    private static final int GREY = Color.rgb(180, 190, 205);
+    private static final int BG = Color.rgb(7, 12, 20);
+    private static final int PANEL = Color.rgb(17, 28, 42);
+    private static final int PANEL_2 = Color.rgb(24, 39, 56);
+    private static final int CYAN = Color.rgb(40, 218, 211);
+    private static final int BLUE = Color.rgb(20, 150, 235);
+    private static final int WHITE = Color.rgb(242, 248, 252);
+    private static final int MUTED = Color.rgb(160, 180, 197);
 
-    private static final UUID SERVICE_UUID =
-            UUID.fromString("0000fe20-0000-1000-8000-00805f9b34fb");
+    private static final String RUNNER_MAC = "D8:A9:8B:CF:0D:0A";
+    private static final String PREFS = "runner_local_settings";
+    private static final String NOTIFICATION_CHANNEL = "runner_safety";
 
-    private static final UUID FE21_UUID =
-            UUID.fromString("0000fe21-0000-1000-8000-00805f9b34fb");
-
-    private static final UUID CHAR_UUID =
-            UUID.fromString("0000fe22-0000-1000-8000-00805f9b34fb");
-
-    private static final UUID CCCD_UUID =
-            UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
-
-    private static final byte[] REAR_SEQUENCE = new byte[] {
-            0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    };
-
-    private static final byte[] FRONT_SEQUENCE = new byte[] {
-            0x41, 0x40, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
-            0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41
-    };
-
-    private TextView status;
-    private TextView log;
-    private TextView weightText;
-
-    private ImageButton scanButton;
-    private ImageButton rearButton;
-    private ImageButton frontButton;
-    private ImageButton fe21Button;
-    private ImageButton weighButton;
-    private ImageButton calibrateButton;
+    private static final UUID SERVICE_UUID = UUID.fromString("0000fe20-0000-1000-8000-00805f9b34fb");
+    private static final UUID FE21_UUID = UUID.fromString("0000fe21-0000-1000-8000-00805f9b34fb");
+    private static final UUID FE22_UUID = UUID.fromString("0000fe22-0000-1000-8000-00805f9b34fb");
+    private static final UUID FE23_UUID = UUID.fromString("0000fe23-0000-1000-8000-00805f9b34fb");
+    private static final UUID FE25_UUID = UUID.fromString("0000fe25-0000-1000-8000-00805f9b34fb");
+    private static final UUID FE27_UUID = UUID.fromString("0000fe27-0000-1000-8000-00805f9b34fb");
+    private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private BluetoothAdapter adapter;
     private BluetoothGatt gatt;
+    private BluetoothGattCharacteristic commandChar;
+    private BluetoothGattCharacteristic fe21Char;
+    private final Queue<byte[]> writeQueue = new ArrayDeque<>();
+    private final List<BluetoothGattDescriptor> descriptorQueue = new ArrayList<>();
+    private boolean writing = false;
+    private boolean writingDescriptors = false;
 
-    private BluetoothGattCharacteristic commandCharacteristic;
-    private BluetoothGattCharacteristic fe21Characteristic;
-
-    private boolean firstSequenceSent = false;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean weighing = false;
+    private boolean safeZoneEnabled = false;
+    private boolean safeZoneAlerted = false;
+    private int farSamples = 0;
+    private int lastRssi = -100;
+    private float estimatedDistance = -1f;
+    private boolean backLocked = false;
+    private boolean sideLocked = false;
+    private boolean lockStateKnown = false;
+    private String morseCode = "0000";
+    private String weightTextValue = "--.--- kg";
 
-    private String currentStatus = "DÃ©connectÃ©";
-    private String currentWeight = "Poids : -- kg";
+    private TextView connectionLabel;
+    private TextView backStateLabel;
+    private TextView sideStateLabel;
+    private TextView weightLabel;
+    private TextView morseLabel;
+    private TextView safeZoneLabel;
+    private TextView distanceLabel;
+    private Button backLockButton;
+    private Button sideLockButton;
+    private Button weightStartButton;
+    private Button safeZoneButton;
+    private Button safeZoneToggleButton;
+    private EditText[] morseInputs;
 
-    private final StringBuilder logHistory =
-            new StringBuilder("En attenteâ€¦");
+    private final Runnable weightRunnable = new Runnable() {
+        @Override public void run() {
+            if (!weighing || commandChar == null || gatt == null) return;
+            sendFe22(new byte[]{2, 1});
+            handler.postDelayed(this, 1000);
+        }
+    };
 
-    private final Handler handler =
-            new Handler(Looper.getMainLooper());
-
-    private final Handler weighHandler =
-            new Handler(Looper.getMainLooper());
+    private final Runnable rssiRunnable = new Runnable() {
+        @Override public void run() {
+            if (!safeZoneEnabled || gatt == null) return;
+            if (hasConnectPermission()) {
+                try { gatt.readRemoteRssi(); } catch (SecurityException ignored) { }
+            }
+            handler.postDelayed(this, 2200);
+        }
+    };
 
     @Override
-    public void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-
-        BluetoothManager manager =
-                (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
-
-        adapter = manager.getAdapter();
-
-        showConnection();
-
-        updateButtons();
-        requestLocationPermissionIfNeeded();
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        safeZoneEnabled = prefs.getBoolean("safe_zone", false);
+        morseCode = prefs.getString("morse", "0000");
+        BluetoothManager manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        adapter = manager == null ? null : manager.getAdapter();
+        createNotificationChannel();
+        showConnectionScreen();
+        requestPermissionsIfNeeded();
     }
 
-    // ---------------------------------------------------------
-    // OUTILS GRAPHIQUES
-    // ---------------------------------------------------------
+    // ---------------------------- UI ----------------------------
 
-    private LinearLayout createRoot() {
+    private int dp(float value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
 
+    private LinearLayout page() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(22, 22, 22, 22);
-        root.setBackgroundColor(BLACK);
-
+        root.setPadding(dp(20), dp(18), dp(20), dp(18));
+        root.setBackgroundColor(BG);
         return root;
     }
 
-    private TextView createText(String value, int size, int color) {
-
-        TextView text = new TextView(this);
-        text.setText(value);
-        text.setTextSize(size);
-        text.setTextColor(color);
-        text.setGravity(Gravity.CENTER);
-
-        return text;
+    private TextView text(String value, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setGravity(Gravity.CENTER);
+        return t;
     }
 
-    private Button createButton(String value) {
-
-        Button button = new Button(this);
-        button.setText(value);
-        button.setTextSize(16);
-        button.setTextColor(WHITE);
-        button.setAllCaps(false);
-        button.setPadding(15, 12, 15, 12);
-
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(PANEL);
-        background.setCornerRadius(18);
-        background.setStroke(2, BLUE);
-
-        button.setBackground(background);
-
-        LinearLayout.LayoutParams params =
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-
-        params.setMargins(0, 9, 0, 9);
-        button.setLayoutParams(params);
-
-        return button;
+    private TextView heading(String value) {
+        TextView t = text(value, 23, CYAN);
+        t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        t.setPadding(0, dp(8), 0, dp(12));
+        return t;
     }
 
-    private Button createPrimaryButton(String value) {
-
-        Button button = new Button(this);
-        button.setText(value);
-        button.setTextSize(17);
-        button.setTextColor(WHITE);
-        button.setAllCaps(false);
-        button.setPadding(15, 14, 15, 14);
-
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(BLUE);
-        background.setCornerRadius(20);
-
-        button.setBackground(background);
-
-        LinearLayout.LayoutParams params =
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-
-        params.setMargins(0, 12, 0, 12);
-        button.setLayoutParams(params);
-
-        return button;
+    private GradientDrawable shape(int color, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(18));
+        d.setStroke(dp(1), stroke);
+        return d;
     }
 
-
-    private ImageButton createImageButton(int imageResource, int heightDp) {
-        ImageButton button = new ImageButton(this);
-        button.setImageResource(imageResource);
-        button.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
-        button.setBackgroundColor(Color.TRANSPARENT);
-        button.setPadding(4, 4, 4, 4);
-        button.setAdjustViewBounds(true);
-        button.setContentDescription("Bouton RUNNER");
-
-        int height = (int) (heightDp * getResources().getDisplayMetrics().density + 0.5f);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, height);
-        params.setMargins(0, 7, 0, 7);
-        button.setLayoutParams(params);
-        return button;
+    private Button action(String value, boolean primary) {
+        Button b = new Button(this);
+        b.setText(value);
+        b.setTextColor(WHITE);
+        b.setTextSize(15);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        b.setPadding(dp(12), dp(12), dp(12), dp(12));
+        b.setBackground(shape(primary ? Color.rgb(0, 116, 151) : PANEL_2, primary ? CYAN : BLUE));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
+        p.setMargins(0, dp(6), 0, dp(6));
+        b.setLayoutParams(p);
+        return b;
     }
 
-    private TextView createHeader(String value) {
-
-        TextView title = createText(value, 25, BLUE);
-        title.setPadding(0, 12, 0, 18);
-
-        return title;
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        c.setBackground(shape(PANEL, Color.rgb(35, 73, 93)));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.setMargins(0, dp(7), 0, dp(7));
+        c.setLayoutParams(p);
+        return c;
     }
 
-    private GradientDrawable roundedPanel() {
-
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(PANEL);
-        background.setCornerRadius(24);
-        background.setStroke(2, BLUE);
-
-        return background;
+    private void addHeader(LinearLayout root, String subtitle) {
+        TextView title = heading("RUNNER");
+        root.addView(title);
+        TextView sub = text(subtitle, 12, MUTED);
+        sub.setPadding(0, 0, 0, dp(10));
+        root.addView(sub);
     }
 
-    private void clearScreenButtons() {
-        status = null;
-        log = null;
-        weightText = null;
-        scanButton = null;
-        rearButton = null;
-        frontButton = null;
-        fe21Button = null;
-        weighButton = null;
-        calibrateButton = null;
-    }
-
-    // ---------------------------------------------------------
-    // ILLUSTRATION DE LA VALISE
-    // ---------------------------------------------------------
-
-    private class SuitcaseView extends View {
-
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-        public SuitcaseView(Context context) {
-            super(context);
+    private void showConnectionScreen() {
+        LinearLayout root = page();
+        root.setGravity(Gravity.CENTER);
+        ImageView hero = new ImageView(this);
+        hero.setImageResource(R.drawable.bg_device_list_runner);
+        hero.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        root.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        TextView title = heading("THE RUNNER");
+        root.addView(title);
+        TextView sub = text(isConnected() ? "Valise connectée" : "Commande Bluetooth indépendante", 13, MUTED);
+        root.addView(sub);
+        Button connect = action(isConnected() ? "CONNECTÉE" : "CONNECTER LA VALISE", true);
+        connect.setOnClickListener(v -> startScan());
+        root.addView(connect);
+        if (isConnected()) {
+            Button menu = action("OUVRIR LES COMMANDES", false);
+            menu.setOnClickListener(v -> showMainMenu());
+            root.addView(menu);
         }
+        setContentView(root);
+    }
 
-        @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
+    private void showMainMenu() {
+        LinearLayout root = page();
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        ImageView hero = new ImageView(this);
+        hero.setImageResource(R.drawable.bg_device_runner);
+        hero.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        root.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(250)));
+        TextView title = heading("RUNNER");
+        root.addView(title);
+        connectionLabel = text(isConnected() ? "● CONNECTÉE" : "○ DÉCONNECTÉE", 13, isConnected() ? CYAN : MUTED);
+        root.addView(connectionLabel);
+        Button lock = action("VERROUILLAGE AVANT / ARRIÈRE", true);
+        lock.setOnClickListener(v -> showLockScreen()); root.addView(lock);
+        Button weigh = action("PESÉE ET CALIBRAGE", false);
+        weigh.setOnClickListener(v -> showWeightScreen()); root.addView(weigh);
+        safeZoneButton = action(safeZoneEnabled ? "SAFE ZONE : ACTIVÉE" : "SAFE ZONE : DÉSACTIVÉE", false);
+        safeZoneButton.setOnClickListener(v -> showSafeZoneScreen()); root.addView(safeZoneButton);
+        Button morse = action("CODE MORSE", false);
+        morse.setOnClickListener(v -> showMorseScreen()); root.addView(morse);
+        Button map = action("LOCALISATION — GOOGLE MAPS", false);
+        map.setOnClickListener(v -> openGoogleMaps()); root.addView(map);
+        Button reconnect = action("RECHERCHER RUNNER", false);
+        reconnect.setOnClickListener(v -> startScan()); root.addView(reconnect);
+        setContentView(root);
+    }
 
-            float cx = getWidth() / 2f;
-            float cy = getHeight() / 2f;
+    private void showLockScreen() {
+        LinearLayout root = page();
+        addHeader(root, "ÉTAT DES DEUX VERROUS");
+        LinearLayout c = card();
+        backStateLabel = text("BACK : " + lockText(backLocked), 17, WHITE);
+        c.addView(backStateLabel);
+        root.addView(c);
+        backLockButton = action(backLocked ? "DÉVERROUILLER BACK" : "VERROUILLER BACK", true);
+        backLockButton.setOnClickListener(v -> setBackLock(!backLocked)); root.addView(backLockButton);
+        LinearLayout s = card();
+        sideStateLabel = text("SIDE : " + lockText(sideLocked), 17, WHITE);
+        s.addView(sideStateLabel);
+        root.addView(s);
+        sideLockButton = action(sideLocked ? "DÉVERROUILLER SIDE" : "VERROUILLER SIDE", true);
+        sideLockButton.setOnClickListener(v -> setSideLock(!sideLocked)); root.addView(sideLockButton);
+        Button refresh = action("LIRE L'ÉTAT RÉEL DES VERROUS", false);
+        refresh.setOnClickListener(v -> queryLockStatus()); root.addView(refresh);
+        Button back = action("RETOUR", false);
+        back.setOnClickListener(v -> showMainMenu()); root.addView(back);
+        updateLockUi();
+        setContentView(root);
+        if (isConnected()) queryLockStatus();
+    }
 
-            float bodyWidth = getWidth() * 0.43f;
-            float bodyHeight = getHeight() * 0.65f;
+    private String lockText(boolean locked) { return locked ? "VERROUILLÉ" : "OUVERT"; }
 
-            float left = cx - bodyWidth / 2f;
-            float top = cy - bodyHeight / 2f;
-            float right = cx + bodyWidth / 2f;
-            float bottom = cy + bodyHeight / 2f;
+    private void updateLockUi() {
+        if (backStateLabel != null) backStateLabel.setText("BACK : " + (lockStateKnown ? lockText(backLocked) : "ÉTAT INCONNU"));
+        if (sideStateLabel != null) sideStateLabel.setText("SIDE : " + (lockStateKnown ? lockText(sideLocked) : "ÉTAT INCONNU"));
+        if (backLockButton != null) { backLockButton.setText(backLocked ? "DÉVERROUILLER BACK" : "VERROUILLER BACK"); backLockButton.setEnabled(isConnected() && lockStateKnown); }
+        if (sideLockButton != null) { sideLockButton.setText(sideLocked ? "DÉVERROUILLER SIDE" : "VERROUILLER SIDE"); sideLockButton.setEnabled(isConnected() && lockStateKnown); }
+    }
 
-            paint.setColor(Color.rgb(29, 38, 53));
-            paint.setStyle(Paint.Style.FILL);
+    private void showWeightScreen() {
+        LinearLayout root = page();
+        addHeader(root, "PESÉE RUNNER — FIRMWARE 30");
+        LinearLayout c = card();
+        weightLabel = text(weightTextValue, 34, WHITE);
+        weightLabel.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        c.addView(weightLabel);
+        root.addView(c);
+        weightStartButton = action(weighing ? "ARRÊTER LA PESÉE" : "DÉMARRER LA PESÉE", true);
+        weightStartButton.setOnClickListener(v -> startOrStopWeighing()); root.addView(weightStartButton);
+        Button calibrate = action("CALIBRER LA PESÉE", false);
+        calibrate.setOnClickListener(v -> calibrateWeight()); root.addView(calibrate);
+        Button back = action("RETOUR", false);
+        back.setOnClickListener(v -> showMainMenu()); root.addView(back);
+        setContentView(root);
+    }
 
-            canvas.drawRoundRect(
-                    new RectF(left, top, right, bottom),
-                    25, 25, paint
-            );
-
-            paint.setColor(BLUE);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(5);
-
-            canvas.drawRoundRect(
-                    new RectF(left, top, right, bottom),
-                    25, 25, paint
-            );
-
-            // PoignÃ©e supÃ©rieure
-            canvas.drawRoundRect(
-                    new RectF(cx - 32, top - 28, cx + 32, top + 5),
-                    10, 10, paint
-            );
-
-            // Bande centrale
-            canvas.drawLine(
-                    cx, top + 12,
-                    cx, bottom - 12,
-                    paint
-            );
-
-            // Roues
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(BLUE);
-
-            canvas.drawCircle(left + 20, bottom + 10, 9, paint);
-            canvas.drawCircle(right - 20, bottom + 10, 9, paint);
-
-            // Petit voyant lumineux
-            paint.setColor(WHITE);
-            canvas.drawCircle(cx, cy, 5, paint);
+    private void showMorseScreen() {
+        LinearLayout root = page();
+        addHeader(root, "CODE MORSE — 4 CHIFFRES");
+        TextView info = text("Code actuel : " + morseCode, 17, WHITE);
+        morseLabel = info;
+        root.addView(info);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        morseInputs = new EditText[4];
+        for (int i = 0; i < 4; i++) {
+            EditText e = new EditText(this);
+            e.setSingleLine(true);
+            e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            e.setText(String.valueOf(morseCode.charAt(i)));
+            e.setTextColor(WHITE);
+            e.setTextSize(24);
+            e.setGravity(Gravity.CENTER);
+            e.setBackground(shape(PANEL_2, CYAN));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(58), 1);
+            p.setMargins(dp(4), dp(20), dp(4), dp(20));
+            row.addView(e, p);
+            morseInputs[i] = e;
         }
-    }
-
-    private void addSuitcaseIllustration(LinearLayout parent, int height) {
-
-        SuitcaseView suitcase = new SuitcaseView(this);
-
-        LinearLayout.LayoutParams params =
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        height
-                );
-
-        suitcase.setLayoutParams(params);
-        parent.addView(suitcase);
-    }
-
-    // ---------------------------------------------------------
-    // Ã‰CRAN DE CONNEXION
-    // ---------------------------------------------------------
-
-    private void showConnection() {
-        clearScreenButtons();
-
-        LinearLayout root = createRoot();
-        root.setPadding(20, 20, 20, 20);
-        root.setGravity(Gravity.CENTER);
-        root.setBackgroundResource(R.drawable.menu_cnt);
-
-        scanButton = createImageButton(R.drawable.connecter, 92);
-        scanButton.setContentDescription("Connecter RUNNER");
-        scanButton.setOnClickListener(v -> startScan());
-        root.addView(scanButton);
-
+        root.addView(row);
+        Button read = action("LIRE LE CODE DE LA VALISE", false);
+        read.setOnClickListener(v -> readMorse()); root.addView(read);
+        Button save = action("ENREGISTRER LE NOUVEAU CODE", true);
+        save.setOnClickListener(v -> writeMorse()); root.addView(save);
+        Button back = action("RETOUR", false);
+        back.setOnClickListener(v -> showMainMenu()); root.addView(back);
         setContentView(root);
-        updateButtons();
     }
 
-    // ---------------------------------------------------------
-    // MENU PRINCIPAL
-    // ---------------------------------------------------------
-
-    private void showHome() {
-        clearScreenButtons();
-
-        LinearLayout root = createRoot();
-        root.setPadding(24, 24, 24, 24);
-        root.setGravity(Gravity.CENTER);
-        root.setBackgroundResource(R.drawable.menu_p);
-
-        View topSpace = new View(this);
-        root.addView(topSpace, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-
-        ImageButton lockMenu = createImageButton(R.drawable.verrouillage, 78);
-        lockMenu.setContentDescription("Verrouillage");
-        lockMenu.setOnClickListener(v -> showLockMenu());
-        root.addView(lockMenu);
-
-        ImageButton weightMenu = createImageButton(R.drawable.pesee, 78);
-        weightMenu.setContentDescription("PesÃ©e");
-        weightMenu.setOnClickListener(v -> showWeightMenu());
-        root.addView(weightMenu);
-
-        fe21Button = createImageButton(R.drawable.insecure, 78);
-        fe21Button.setContentDescription("Insecure");
-        fe21Button.setOnClickListener(v -> confirmFe21PowerOff());
-        root.addView(fe21Button);
-
-        View bottomSpace = new View(this);
-        root.addView(bottomSpace, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-
+    private void showSafeZoneScreen() {
+        LinearLayout root = page();
+        addHeader(root, "ALERTE DE PROXIMITÉ BLUETOOTH");
+        safeZoneLabel = text(safeZoneEnabled ? "SAFE ZONE ACTIVÉE" : "SAFE ZONE DÉSACTIVÉE", 20, CYAN);
+        root.addView(safeZoneLabel);
+        distanceLabel = text(distanceText(), 16, WHITE);
+        distanceLabel.setPadding(0, dp(20), 0, dp(20));
+        root.addView(distanceLabel);
+        safeZoneToggleButton = action(safeZoneEnabled ? "DÉSACTIVER SAFE ZONE" : "ACTIVER SAFE ZONE", true);
+        safeZoneToggleButton.setOnClickListener(v -> toggleSafeZone()); root.addView(safeZoneToggleButton);
+        TextView note = text("Le seuil de 20 m est estimé à partir du signal Bluetooth (RSSI). Les murs, le corps et les interférences peuvent modifier l'estimation.", 12, MUTED);
+        root.addView(note);
+        Button back = action("RETOUR", false);
+        back.setOnClickListener(v -> showMainMenu()); root.addView(back);
         setContentView(root);
-        updateButtons();
     }
 
-    // ---------------------------------------------------------
-    // MENU VERROUILLAGE
-    // ---------------------------------------------------------
-
-    private void showLockMenu() {
-        clearScreenButtons();
-
-        LinearLayout root = createRoot();
-        root.setPadding(24, 24, 24, 24);
-        root.setGravity(Gravity.CENTER);
-        root.setBackgroundResource(R.drawable.menu_verrouillage);
-
-        View topSpace = new View(this);
-        root.addView(topSpace, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-
-        frontButton = createImageButton(R.drawable.activer_side, 78);
-        frontButton.setContentDescription("Activer SIDE");
-        frontButton.setOnClickListener(v -> confirmAndSend(true));
-        root.addView(frontButton);
-
-        rearButton = createImageButton(R.drawable.activer_back, 78);
-        rearButton.setContentDescription("Activer BACK");
-        rearButton.setOnClickListener(v -> confirmAndSend(false));
-        root.addView(rearButton);
-
-        ImageButton backButton = createImageButton(R.drawable.retour, 70);
-        backButton.setContentDescription("Retour");
-        backButton.setOnClickListener(v -> showHome());
-        root.addView(backButton);
-
-        View bottomSpace = new View(this);
-        root.addView(bottomSpace, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-
-        setContentView(root);
-        updateButtons();
+    private String distanceText() {
+        if (!isConnected()) return "Valise non connectée";
+        if (estimatedDistance < 0) return "Mesure de proximité en attente…";
+        return String.format(Locale.FRANCE, "Distance estimée : %.1f m  (RSSI %d dBm)", estimatedDistance, lastRssi);
     }
 
-    // ---------------------------------------------------------
-    // MENU PESÃ‰E
-    // ---------------------------------------------------------
+    // ------------------------- Permissions -------------------------
 
-    private void showWeightMenu() {
-        clearScreenButtons();
-
-        LinearLayout root = createRoot();
-        root.setPadding(24, 24, 24, 24);
-        root.setGravity(Gravity.CENTER);
-        root.setBackgroundResource(R.drawable.menu_pesee);
-
-        View topSpace = new View(this);
-        root.addView(topSpace, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-
-        weightText = createText(currentWeight, 26, WHITE);
-        weightText.setTypeface(null, android.graphics.Typeface.BOLD);
-        weightText.setPadding(0, 10, 0, 14);
-        root.addView(weightText);
-
-        weighButton = createImageButton(R.drawable.demarrer_la_pesee, 78);
-        weighButton.setContentDescription(
-                weighing ? "ArrÃªter la pesÃ©e" : "DÃ©marrer la pesÃ©e");
-        weighButton.setOnClickListener(v -> startOrStopWeighing());
-        root.addView(weighButton);
-
-        calibrateButton = createImageButton(R.drawable.calibrer_la_pesee, 78);
-        calibrateButton.setContentDescription("Calibrer la pesÃ©e");
-        calibrateButton.setOnClickListener(v -> calibrateWeight());
-        root.addView(calibrateButton);
-
-        ImageButton backButton = createImageButton(R.drawable.retour, 70);
-        backButton.setContentDescription("Retour");
-        backButton.setOnClickListener(v -> showHome());
-        root.addView(backButton);
-
-        View bottomSpace = new View(this);
-        root.addView(bottomSpace, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-
-        setContentView(root);
-        updateButtons();
-    }
-
-    // ---------------------------------------------------------
-    // AUTORISATIONS ET BLUETOOTH
-    // ---------------------------------------------------------
-
-    private void requestLocationPermissionIfNeeded() {
-
-        if (Build.VERSION.SDK_INT >= 23 &&
-                Build.VERSION.SDK_INT <= 30 &&
-                checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                        != PackageManager.PERMISSION_GRANTED) {
-
-            requestPermissions(
-                    new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
-                    10
-            );
+    private void requestPermissionsIfNeeded() {
+        List<String> needed = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.BLUETOOTH_SCAN);
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+        } else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
         }
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        if (!needed.isEmpty()) requestPermissions(needed.toArray(new String[0]), 41);
     }
 
     private boolean hasScanPermission() {
-
-        return Build.VERSION.SDK_INT > 30 ||
-                checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                        == PackageManager.PERMISSION_GRANTED;
+        if (Build.VERSION.SDK_INT >= 31) return checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
+    private boolean hasConnectPermission() {
+        return Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    // --------------------------- BLE scan ---------------------------
+
+    @SuppressLint("MissingPermission")
     private void startScan() {
-
-        if (adapter == null || !adapter.isEnabled()) {
-            setStatus("Active le Bluetooth du tÃ©lÃ©phone.");
-            return;
-        }
-
-        if (!hasScanPermission()) {
-            requestLocationPermissionIfNeeded();
-            setStatus("Autorise la localisation pour rechercher RUNNER.");
-            return;
-        }
-
-        stopWeighing();
+        if (!hasScanPermission()) { requestPermissionsIfNeeded(); toast("Autorise Bluetooth et localisation pour continuer."); return; }
+        if (adapter == null || !adapter.isEnabled()) { toast("Active le Bluetooth du téléphone."); return; }
         closeGatt();
-
-        firstSequenceSent = false;
-        commandCharacteristic = null;
-        fe21Characteristic = null;
-
-        updateButtons();
-
-        setStatus("Recherche de RUNNERâ€¦");
-        addLog("DÃ©marrage du scan BLE (10 secondes).");
-
         BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
-
-        if (scanner == null) {
-            setStatus("Scanner Bluetooth indisponible.");
-            return;
-        }
-
+        if (scanner == null) { toast("Scanner Bluetooth indisponible."); return; }
+        toast("Recherche de RUNNER…");
+        showConnectionScreen();
         scanner.startScan(scanCallback);
-
         handler.postDelayed(() -> {
-
-            try {
-                scanner.stopScan(scanCallback);
-            } catch (Exception ignored) {
-            }
-
-            if (gatt == null) {
-                setStatus("RUNNER non trouvÃ©. RÃ©essaie.");
-            }
-
-        }, 10000);
+            try { scanner.stopScan(scanCallback); } catch (Exception ignored) { }
+            if (gatt == null) toast("RUNNER non trouvée. Réessaie près de la valise.");
+        }, 12000);
     }
 
     private final ScanCallback scanCallback = new ScanCallback() {
-
-        @Override
-        public void onScanResult(int callbackType, ScanResult result) {
-
+        @SuppressLint("MissingPermission")
+        @Override public void onScanResult(int callbackType, ScanResult result) {
             BluetoothDevice device = result.getDevice();
-            String name = device.getName();
-
-            if ((name != null && name.equalsIgnoreCase("RUNNER")) ||
-                    "D8:A9:8B:CF:0D:0A".equalsIgnoreCase(device.getAddress())) {
-
+            String name = "";
+            try { name = device.getName(); } catch (SecurityException ignored) { }
+            if ((name != null && name.equalsIgnoreCase("RUNNER")) || RUNNER_MAC.equalsIgnoreCase(device.getAddress())) {
                 BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
-
-                if (scanner != null) {
-                    scanner.stopScan(this);
-                }
-
-                addLog("RUNNER trouvÃ© : " + device.getAddress());
-                setStatus("Connexion Ã  RUNNERâ€¦");
-
-                gatt = device.connectGatt(
-                        MainActivity.this,
-                        false,
-                        gattCallback
-                );
+                if (scanner != null) try { scanner.stopScan(this); } catch (Exception ignored) { }
+                runOnUiThread(() -> toast("RUNNER trouvée — connexion…"));
+                gatt = device.connectGatt(MainActivity.this, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
             }
         }
-
-        @Override
-        public void onScanFailed(int errorCode) {
-            setStatus("Ã‰chec du scan BLE : " + errorCode);
-        }
+        @Override public void onScanFailed(int errorCode) { runOnUiThread(() -> toast("Erreur scan BLE : " + errorCode)); }
     };
 
-    private final BluetoothGattCallback gattCallback =
-            new BluetoothGattCallback() {
+    // ----------------------- BLE GATT + notifications -----------------------
 
-        @Override
-        public void onConnectionStateChange(
-                BluetoothGatt bluetoothGatt,
-                int statusCode,
-                int newState) {
-
-            runOnUiThread(() -> {
-
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-
-                    setStatus("ConnectÃ©. Recherche des servicesâ€¦");
-                    addLog("Connexion BLE Ã©tablie.");
-
-                    bluetoothGatt.discoverServices();
-
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-
-                    stopWeighing();
-
-                    setStatus("DÃ©connectÃ©.");
-
-                    commandCharacteristic = null;
-                    fe21Characteristic = null;
-                    firstSequenceSent = false;
-
-                    if (gatt == bluetoothGatt) {
-                        gatt = null;
-                    }
-
-                    updateButtons();
-                    addLog("Connexion interrompue (status "
-                            + statusCode + ").");
-
-                    showConnection();
-                }
-            });
+    private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        @Override public void onConnectionStateChange(BluetoothGatt bluetoothGatt, int status, int newState) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                runOnUiThread(() -> toast("Bluetooth connecté — lecture des services…"));
+                bluetoothGatt.discoverServices();
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                stopWeighing();
+                handler.removeCallbacks(rssiRunnable);
+                if (safeZoneEnabled) sendAlert("SAFE ZONE", "La connexion Bluetooth avec RUNNER est perdue.");
+                commandChar = null;
+                fe21Char = null;
+                writeQueue.clear();
+                writing = false;
+                if (gatt == bluetoothGatt) gatt = null;
+                runOnUiThread(() -> { toast("RUNNER déconnectée."); showConnectionScreen(); });
+            }
         }
 
-        @Override
-        public void onServicesDiscovered(
-                BluetoothGatt bluetoothGatt,
-                int statusCode) {
-
-            if (statusCode != BluetoothGatt.GATT_SUCCESS) {
-                runOnUiThread(() ->
-                        setStatus("Erreur de recherche des services."));
-                return;
-            }
-
-            BluetoothGattService service =
-                    bluetoothGatt.getService(SERVICE_UUID);
-
-            if (service == null) {
-                runOnUiThread(() ->
-                        setStatus("Service FE20 introuvable."));
-                return;
-            }
-
-            commandCharacteristic =
-                    service.getCharacteristic(CHAR_UUID);
-
-            fe21Characteristic =
-                    service.getCharacteristic(FE21_UUID);
-
-            if (commandCharacteristic == null) {
-                runOnUiThread(() ->
-                        setStatus("CaractÃ©ristique FE22 introuvable."));
-                return;
-            }
-
-            bluetoothGatt.setCharacteristicNotification(
-                    commandCharacteristic,
-                    true
-            );
-
-            if (fe21Characteristic != null) {
-                bluetoothGatt.setCharacteristicNotification(
-                        fe21Characteristic,
-                        true
-                );
-            }
-
-            BluetoothGattDescriptor descriptor =
-                    commandCharacteristic.getDescriptor(CCCD_UUID);
-
-            if (descriptor != null) {
-
-                descriptor.setValue(
-                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                );
-
-                bluetoothGatt.writeDescriptor(descriptor);
-            }
-
-            runOnUiThread(() -> {
-
-                setStatus("RUNNER connectÃ© â€” prÃªt.");
-
-                addLog("Service FE20 et caractÃ©ristique FE22 trouvÃ©s.");
-
-                if (fe21Characteristic != null) {
-                    addLog("CaractÃ©ristique FE21 trouvÃ©e.");
-                    addLog("PropriÃ©tÃ©s FE21 : "
-                            + fe21Characteristic.getProperties());
-                } else {
-                    addLog("FE21 introuvable.");
+        @SuppressLint("MissingPermission")
+        @Override public void onServicesDiscovered(BluetoothGatt bluetoothGatt, int status) {
+            if (status != BluetoothGatt.GATT_SUCCESS) { runOnUiThread(() -> toast("Échec de découverte des services.")); return; }
+            BluetoothGattService service = bluetoothGatt.getService(SERVICE_UUID);
+            if (service == null) { runOnUiThread(() -> toast("Service FE20 introuvable.")); return; }
+            commandChar = service.getCharacteristic(FE22_UUID);
+            fe21Char = service.getCharacteristic(FE21_UUID);
+            if (commandChar == null) { runOnUiThread(() -> toast("Caractéristique FE22 introuvable.")); return; }
+            descriptorQueue.clear();
+            UUID[] notifyIds = new UUID[]{FE22_UUID, FE23_UUID, FE25_UUID, FE27_UUID, FE21_UUID};
+            for (UUID id : notifyIds) {
+                BluetoothGattCharacteristic ch = service.getCharacteristic(id);
+                if (ch == null) continue;
+                int props = ch.getProperties();
+                if ((props & (BluetoothGattCharacteristic.PROPERTY_NOTIFY | BluetoothGattCharacteristic.PROPERTY_INDICATE)) == 0) continue;
+                bluetoothGatt.setCharacteristicNotification(ch, true);
+                BluetoothGattDescriptor d = ch.getDescriptor(CCCD_UUID);
+                if (d != null) {
+                    d.setValue((props & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+                            ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                            : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    descriptorQueue.add(d);
                 }
-
-                showHome();
-                updateButtons();
-            });
+            }
+            runOnUiThread(() -> { toast("RUNNER connectée."); showMainMenu(); });
+            if (safeZoneEnabled) { startSafeZoneService(); handler.post(rssiRunnable); }
+            writeNextDescriptor(bluetoothGatt);
         }
 
-        @Override
-        public void onDescriptorWrite(
-                BluetoothGatt bluetoothGatt,
-                BluetoothGattDescriptor descriptor,
-                int status) {
-
+        @SuppressLint("MissingPermission")
+        @Override public void onDescriptorWrite(BluetoothGatt bluetoothGatt, BluetoothGattDescriptor descriptor, int status) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                runOnUiThread(() ->
-                        addLog("Erreur activation notifications : " + status));
-                return;
+                runOnUiThread(() -> toast("Notification BLE non activée : " + status));
             }
-
-            BluetoothGattCharacteristic characteristic =
-                    descriptor.getCharacteristic();
-
-            if (CHAR_UUID.equals(characteristic.getUuid())) {
-
-                if (fe21Characteristic != null) {
-
-                    BluetoothGattDescriptor fe21Descriptor =
-                            fe21Characteristic.getDescriptor(CCCD_UUID);
-
-                    if (fe21Descriptor != null) {
-
-                        fe21Descriptor.setValue(
-                                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        );
-
-                        boolean started =
-                                bluetoothGatt.writeDescriptor(fe21Descriptor);
-
-                        runOnUiThread(() -> addLog(started
-                                ? "Activation notifications FE21 demandÃ©e."
-                                : "Impossible d'activer les notifications FE21."));
-                    }
-                }
-
-            } else if (FE21_UUID.equals(characteristic.getUuid())) {
-
-                runOnUiThread(() ->
-                        addLog("Notifications FE21 activÃ©es."));
-            }
+            writeNextDescriptor(bluetoothGatt);
         }
 
-        @Override
-        public void onCharacteristicChanged(
-                BluetoothGatt bluetoothGatt,
-                BluetoothGattCharacteristic characteristic) {
-
-            byte[] value = characteristic.getValue();
-
-            if (value == null) {
-                return;
-            }
-
-            if (CHAR_UUID.equals(characteristic.getUuid())) {
-
-                byte[] decoded = decodePlevoPacket(value);
-
-                runOnUiThread(() -> {
-
-                    addLog("FE22 reÃ§u : " + toHex(value));
-
-                    if (decoded == null) {
-                        addLog("Paquet FE22 non validÃ©.");
-                        return;
-                    }
-
-                    addLog("FE22 dÃ©codÃ© : " + toHex(decoded));
-
-                    if (decoded.length >= 4) {
-
-                        int rawWeight =
-                                ((decoded[2] & 0xFF) << 8)
-                                | (decoded[3] & 0xFF);
-
-                        float kg = rawWeight / 1000.0f;
-
-                        currentWeight = String.format(
-                                java.util.Locale.US,
-                                "Poids : %.3f kg",
-                                kg
-                        );
-
-                        if (weightText != null) {
-                            weightText.setText(currentWeight);
-                        }
-                    }
-                });
-
-            } else {
-
-                runOnUiThread(() ->
-                        addLog("Notification "
-                                + characteristic.getUuid()
-                                + " : " + toHex(value)));
-            }
+        @Override public void onCharacteristicChanged(BluetoothGatt bluetoothGatt, BluetoothGattCharacteristic characteristic) {
+            byte[] data = characteristic.getValue();
+            processNotification(characteristic.getUuid(), data);
         }
 
-        @Override
-        public void onCharacteristicWrite(
-                BluetoothGatt bluetoothGatt,
-                BluetoothGattCharacteristic characteristic,
-                int statusCode) {
+        @Override public void onCharacteristicChanged(BluetoothGatt bluetoothGatt, BluetoothGattCharacteristic characteristic, byte[] value) {
+            processNotification(characteristic.getUuid(), value);
+        }
 
-            runOnUiThread(() ->
-                    addLog(statusCode == BluetoothGatt.GATT_SUCCESS
-                            ? "Ã‰criture BLE confirmÃ©e."
-                            : "Erreur dâ€™Ã©criture BLE : " + statusCode));
+        @SuppressLint("MissingPermission")
+        @Override public void onCharacteristicWrite(BluetoothGatt bluetoothGatt, BluetoothGattCharacteristic characteristic, int status) {
+            writing = false;
+            if (status != BluetoothGatt.GATT_SUCCESS) runOnUiThread(() -> toast("Écriture BLE refusée : " + status));
+            pumpWriteQueue();
+        }
+
+        @Override public void onReadRemoteRssi(BluetoothGatt bluetoothGatt, int rssi, int status) {
+            if (status != BluetoothGatt.GATT_SUCCESS) return;
+            lastRssi = rssi;
+            // Approximation initiale: txPower -59 dBm, path-loss exponent 2.
+            estimatedDistance = (float) Math.pow(10.0, (-59.0 - rssi) / 20.0);
+            runOnUiThread(() -> { if (distanceLabel != null) distanceLabel.setText(distanceText()); });
         }
     };
 
-    // ---------------------------------------------------------
-    // VERROUS
-    // ---------------------------------------------------------
-
-    private void confirmAndSend(boolean front) {
-
-        if (commandCharacteristic == null || gatt == null) {
-            Toast.makeText(this,
-                    "Connecte dâ€™abord RUNNER.",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        if (front && !firstSequenceSent) {
-            Toast.makeText(this,
-                    "Envoie dâ€™abord la sÃ©quence 1.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-
-        String message = front
-                ? "Envoyer la sÃ©quence 2 au verrou SIDE ?"
-                : "Envoyer la sÃ©quence 1 au verrou BACK ?";
-
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Confirmer lâ€™envoi")
-                .setMessage(message)
-                .setNegativeButton("Annuler", (d, w) -> {
-                })
-                .setPositiveButton("Envoyer",
-                        (d, w) -> send(
-                                front ? FRONT_SEQUENCE : REAR_SEQUENCE,
-                                front
-                        ))
-                .show();
-    }
-
-    private void send(byte[] payload, boolean front) {
-
-        if (gatt == null || commandCharacteristic == null) {
-            return;
-        }
-
-        commandCharacteristic.setWriteType(
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        );
-
-        commandCharacteristic.setValue(payload);
-
-        boolean accepted =
-                gatt.writeCharacteristic(commandCharacteristic);
-
-        if (accepted) {
-
-            if (!front) {
-                firstSequenceSent = true;
+    @SuppressLint("MissingPermission")
+    private void writeNextDescriptor(BluetoothGatt bluetoothGatt) {
+        if (descriptorQueue.isEmpty()) {
+            if (!writingDescriptors) {
+                writingDescriptors = true;
+                handler.postDelayed(() -> { queryLockStatus(); readMorse(); }, 350);
             }
-
-            addLog("Envoi "
-                    + (front ? "sÃ©quence SIDE" : "sÃ©quence BACK")
-                    + " : " + toHex(payload));
-
-            updateButtons();
-
-        } else {
-            addLog("Le tÃ©lÃ©phone a refusÃ© lâ€™Ã©criture BLE.");
-        }
-    }
-
-    // ---------------------------------------------------------
-    // FE21 â€” INSECURE
-    // ---------------------------------------------------------
-
-    private void confirmFe21PowerOff() {
-
-        if (gatt == null || fe21Characteristic == null) {
-            Toast.makeText(this,
-                    "FE21 indisponible. Connecte dâ€™abord RUNNER.",
-                    Toast.LENGTH_SHORT).show();
             return;
         }
-
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Commande FE21")
-                .setMessage(
-                        "Envoyer la commande PLEVO de dÃ©sactivation " +
-                        "de lâ€™anti-perte ?"
-                )
-                .setNegativeButton("Annuler", (d, w) -> {
-                })
-                .setPositiveButton("Envoyer",
-                        (d, w) -> sendFe21PowerOff())
-                .show();
+        BluetoothGattDescriptor next = descriptorQueue.remove(0);
+        if (!bluetoothGatt.writeDescriptor(next)) writeNextDescriptor(bluetoothGatt);
     }
 
-    private void sendFe21PowerOff() {
-
-        if (gatt == null || fe21Characteristic == null) {
-            return;
-        }
-
-        byte[] plainCommand = new byte[] {
-                0x00, 0x00, 0x00, 0x00
-        };
-
-        byte[] encodedCommand =
-                encodePlevoPacket(plainCommand);
-
-        fe21Characteristic.setWriteType(
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        );
-
-        fe21Characteristic.setValue(encodedCommand);
-
-        boolean accepted =
-                gatt.writeCharacteristic(fe21Characteristic);
-
-        if (accepted) {
-            addLog("FE21 â€” commande PLEVO : "
-                    + toHex(encodedCommand));
-        } else {
-            addLog("Le tÃ©lÃ©phone a refusÃ© lâ€™Ã©criture sur FE21.");
-        }
-    }
-
-    // ---------------------------------------------------------
-    // ENCODAGE ET DÃ‰CODAGE PLEVO
-    // ---------------------------------------------------------
-
-    private byte[] encodePlevoPacket(byte[] input) {
-
-        byte[] key = new byte[] {
-                'A', 'n', 't', 'i', 'l', 'o', 's', 't'
-        };
-
-        int checksum = 0;
-
-        for (byte value : input) {
-
-            int current = value & 0xFF;
-
-            for (int bit = 0; bit < 8; bit++) {
-
-                if ((current & 1) != 0) {
-                    checksum ^= key[bit] & 0xFF;
+    private void processNotification(UUID uuid, byte[] packet) {
+        if (packet == null || packet.length < 2) return;
+        byte[] decoded = decodePlevoPacket(packet);
+        if (decoded == null) return;
+        runOnUiThread(() -> {
+            if (decoded.length >= 2 && decoded[0] == 1) {
+                int state = decoded[1] & 0xff;
+                if (state <= 3) {
+                    lockStateKnown = true;
+                    backLocked = (state & 1) != 0;
+                    sideLocked = (state & 2) != 0;
+                    updateLockUi();
+                } else {
+                    lockStateKnown = false;
+                    updateLockUi();
+                    toast("État du verrou non confirmé par la valise.");
                 }
-
-                current >>>= 1;
+            } else if (decoded.length >= 4 && decoded[0] == 2 && decoded[1] == 1) {
+                int raw = ((decoded[2] & 0xff) << 8) | (decoded[3] & 0xff);
+                weightTextValue = String.format(Locale.US, "%.3f kg", raw / 1000.0f);
+                if (weightLabel != null) weightLabel.setText(weightTextValue);
+            } else if (decoded.length >= 3 && decoded[0] == 2 && decoded[1] == 2) {
+                toast(decoded[2] == 1 ? "Calibrage confirmé par RUNNER." : "Calibrage non confirmé.");
+            } else if (decoded.length >= 6 && decoded[0] == 11) {
+                if (decoded[1] == 0) {
+                    morseCode = "" + (decoded[2] & 0xff) + (decoded[3] & 0xff) + (decoded[4] & 0xff) + (decoded[5] & 0xff);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("morse", morseCode).apply();
+                    if (morseLabel != null) morseLabel.setText("Code actuel : " + morseCode);
+                    if (morseInputs != null) for (int i = 0; i < 4; i++) morseInputs[i].setText(String.valueOf(morseCode.charAt(i)));
+                } else if (decoded[1] == 1) {
+                    toast("Nouveau code Morse accepté par RUNNER.");
+                }
             }
-        }
-
-        byte[] output = new byte[input.length + 1];
-
-        output[0] = (byte) checksum;
-
-        for (int i = 0; i < input.length; i++) {
-            output[i + 1] =
-                    (byte) (checksum ^ (input[i] & 0xFF));
-        }
-
-        return output;
+        });
     }
 
-    private byte[] prepareWeightCommand(byte[] command) {
+    private boolean isConnected() { return gatt != null && commandChar != null; }
 
+    // ----------------------- Exact FE22 command framing -----------------------
+
+    private byte[] pad17(byte[] command) {
         byte[] padded = new byte[17];
+        System.arraycopy(command, 0, padded, 0, Math.min(command.length, padded.length));
+        return padded;
+    }
 
-        System.arraycopy(
-                command,
-                0,
-                padded,
-                0,
-                Math.min(command.length, padded.length)
-        );
-
-        return encodePlevoPacket(padded);
+    /** Antilost XOR check byte, matching the PLEVO packet transform. */
+    private byte[] encodePlevoPacket(byte[] plain) {
+        byte[] key = "Antilost".getBytes(StandardCharsets.US_ASCII);
+        int check = 0;
+        for (byte value : plain) {
+            int v = value & 0xff;
+            for (int bit = 0; bit < 8; bit++) {
+                if ((v & 1) != 0) check ^= key[bit] & 0xff;
+                v >>>= 1;
+            }
+        }
+        byte[] out = new byte[plain.length + 1];
+        out[0] = (byte) check;
+        for (int i = 0; i < plain.length; i++) out[i + 1] = (byte) (check ^ (plain[i] & 0xff));
+        return out;
     }
 
     private byte[] decodePlevoPacket(byte[] packet) {
-
-        if (packet == null || packet.length < 2) {
-            return null;
-        }
-
-        int checksum = packet[0] & 0xFF;
-
-        byte[] decoded = new byte[packet.length - 1];
-
-        for (int i = 1; i < packet.length; i++) {
-            decoded[i - 1] =
-                    (byte) ((packet[i] & 0xFF) ^ checksum);
-        }
-
-        byte[] key = new byte[] {
-                'A', 'n', 't', 'i', 'l', 'o', 's', 't'
-        };
-
-        int calculated = 0;
-
-        for (byte value : decoded) {
-
-            int current = value & 0xFF;
-
-            for (int bit = 0; bit < 8; bit++) {
-
-                if ((current & 1) != 0) {
-                    calculated ^= key[bit] & 0xFF;
-                }
-
-                current >>>= 1;
-            }
-        }
-
-        if (calculated != checksum) {
-            return null;
-        }
-
-        return decoded;
+        if (packet.length < 2) return null;
+        int check = packet[0] & 0xff;
+        byte[] plain = new byte[packet.length - 1];
+        for (int i = 1; i < packet.length; i++) plain[i - 1] = (byte) ((packet[i] & 0xff) ^ check);
+        byte[] expected = encodePlevoPacket(plain);
+        if (expected.length != packet.length) return null;
+        for (int i = 0; i < packet.length; i++) if (expected[i] != packet[i]) return null;
+        return plain;
     }
 
-    // ---------------------------------------------------------
-    // PESÃ‰E ET CALIBRAGE
-    // ---------------------------------------------------------
+    private void sendFe22(byte[] command) {
+        if (!isConnected()) { toast("Connecte d'abord RUNNER."); return; }
+        byte[] framed = encodePlevoPacket(pad17(command));
+        writeQueue.add(framed);
+        pumpWriteQueue();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void pumpWriteQueue() {
+        if (writing || writeQueue.isEmpty() || gatt == null || commandChar == null) return;
+        byte[] next = writeQueue.poll();
+        commandChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        commandChar.setValue(next);
+        writing = true;
+        if (!gatt.writeCharacteristic(commandChar)) {
+            writing = false;
+            runOnUiThread(() -> toast("Le téléphone a refusé l'écriture FE22."));
+            handler.postDelayed(this::pumpWriteQueue, 120);
+        }
+    }
+
+    // ----------------------- Lock control -----------------------
+
+    private void queryLockStatus() {
+        lockStateKnown = false;
+        updateLockUi();
+        sendFe22(new byte[]{1, 3});
+    }
+
+    private void setBackLock(boolean lock) {
+        if (!isConnected()) { toast("Connecte d'abord RUNNER."); return; }
+        if (!lockStateKnown) { queryLockStatus(); toast("Lecture de l'état des verrous… réessaie dans un instant."); return; }
+        boolean side = sideLocked;
+        sendFe22(new byte[]{1, (byte) (lock ? 1 : 0), (byte) (side ? 1 : 0)});
+        lockStateKnown = false;
+        updateLockUi();
+        handler.postDelayed(this::queryLockStatus, 900);
+    }
+
+    private void setSideLock(boolean lock) {
+        if (!isConnected()) { toast("Connecte d'abord RUNNER."); return; }
+        if (!lockStateKnown) { queryLockStatus(); toast("Lecture de l'état des verrous… réessaie dans un instant."); return; }
+        boolean back = backLocked;
+        sendFe22(new byte[]{1, (byte) (back ? 1 : 0), (byte) (lock ? 1 : 0)});
+        lockStateKnown = false;
+        updateLockUi();
+        handler.postDelayed(this::queryLockStatus, 900);
+    }
+
+    // ----------------------- Weight -----------------------
 
     private void startOrStopWeighing() {
-
-        if (gatt == null || commandCharacteristic == null) {
-            Toast.makeText(this,
-                    "Connecte d'abord RUNNER.",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        if (weighing) {
-            stopWeighing();
-            return;
-        }
-
+        if (!isConnected()) { toast("Connecte d'abord RUNNER."); return; }
+        if (weighing) { stopWeighing(); return; }
         weighing = true;
-
-        if (weighButton != null) {
-            weighButton.setContentDescription("ArrÃªter la pesÃ©e");
-        }
-
-        sendWeightCommand(new byte[] {0x02, 0x00});
-
-        addLog("DÃ©marrage du cycle de pesÃ©e.");
-
-        weighHandler.postDelayed(weightRunnable, 1000);
+        if (weightStartButton != null) weightStartButton.setText("ARRÊTER LA PESÉE");
+        sendFe22(new byte[]{2, 0});
+        handler.postDelayed(weightRunnable, 1000);
     }
-
-    private final Runnable weightRunnable = new Runnable() {
-
-        @Override
-        public void run() {
-
-            if (!weighing ||
-                    gatt == null ||
-                    commandCharacteristic == null) {
-                return;
-            }
-
-            sendWeightCommand(new byte[] {0x02, 0x01});
-
-            weighHandler.postDelayed(this, 1000);
-        }
-    };
 
     private void stopWeighing() {
-
         weighing = false;
-
-        weighHandler.removeCallbacks(weightRunnable);
-
-        if (weighButton != null) {
-            weighButton.setContentDescription("DÃ©marrer la pesÃ©e");
-        }
-    }
-
-    private void sendWeightCommand(byte[] command) {
-
-        if (gatt == null || commandCharacteristic == null) {
-            return;
-        }
-
-        byte[] packet = prepareWeightCommand(command);
-
-        commandCharacteristic.setWriteType(
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        );
-
-        commandCharacteristic.setValue(packet);
-
-        boolean accepted =
-                gatt.writeCharacteristic(commandCharacteristic);
-
-        addLog(accepted
-                ? "Commande pesÃ©e FE22 : " + toHex(packet)
-                : "Ã‰chec de l'envoi de la commande de pesÃ©e.");
+        handler.removeCallbacks(weightRunnable);
+        if (weightStartButton != null) weightStartButton.setText("DÉMARRER LA PESÉE");
     }
 
     private void calibrateWeight() {
-
-        if (!weighing ||
-                gatt == null ||
-                commandCharacteristic == null) {
-
-            Toast.makeText(this,
-                    "DÃ©marre d'abord la pesÃ©e.",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        new android.app.AlertDialog.Builder(this)
+        if (!weighing) { toast("Démarre d'abord la pesée."); return; }
+        new AlertDialog.Builder(this)
                 .setTitle("Calibrage")
-                .setMessage(
-                        "Place la valise vide sur une surface plane " +
-                        "avant de calibrer. Continuer ?"
-                )
+                .setMessage("Pose la valise vide sur une surface plane avant de continuer.")
                 .setNegativeButton("Annuler", null)
-                .setPositiveButton("Continuer", (d, w) -> {
-
-                    sendWeightCommand(new byte[] {0x02, 0x02});
-
-                    addLog("Commande de calibrage envoyÃ©e.");
-                })
+                .setPositiveButton("Calibrer", (d, w) -> sendFe22(new byte[]{2, 2}))
                 .show();
     }
 
-    // ---------------------------------------------------------
-    // Ã‰TAT DES BOUTONS ET JOURNAL
-    // ---------------------------------------------------------
+    // ----------------------- Morse -----------------------
 
-    private void updateButtons() {
+    private void readMorse() { sendFe22(new byte[]{11, 0}); }
 
-        boolean connected =
-                commandCharacteristic != null && gatt != null;
-
-        if (rearButton != null) {
-            rearButton.setEnabled(connected);
+    private void writeMorse() {
+        if (morseInputs == null) return;
+        int[] digits = new int[4];
+        for (int i = 0; i < 4; i++) {
+            String value = morseInputs[i].getText().toString().trim();
+            if (value.length() != 1 || value.charAt(0) < '0' || value.charAt(0) > '9') {
+                toast("Chaque case doit contenir un chiffre de 0 à 9."); return;
+            }
+            digits[i] = value.charAt(0) - '0';
         }
+        sendFe22(new byte[]{11, 1, (byte) digits[0], (byte) digits[1], (byte) digits[2], (byte) digits[3]});
+        morseCode = "" + digits[0] + digits[1] + digits[2] + digits[3];
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("morse", morseCode).apply();
+    }
 
-        if (frontButton != null) {
-            frontButton.setEnabled(
-                    connected && firstSequenceSent
-            );
+    // ----------------------- SAFE ZONE / RSSI -----------------------
+
+    private void toggleSafeZone() {
+        safeZoneEnabled = !safeZoneEnabled;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("safe_zone", safeZoneEnabled).apply();
+        farSamples = 0;
+        safeZoneAlerted = false;
+        handler.removeCallbacks(rssiRunnable);
+        if (safeZoneEnabled) { startSafeZoneService(); if (isConnected()) handler.post(rssiRunnable); } else stopSafeZoneService();
+        if (safeZoneEnabled && !isConnected()) toast("SAFE ZONE sera surveillée après connexion à RUNNER.");
+        if (safeZoneButton != null) safeZoneButton.setText(safeZoneEnabled ? "SAFE ZONE : ACTIVÉE" : "SAFE ZONE : DÉSACTIVÉE");
+        if (safeZoneToggleButton != null) safeZoneToggleButton.setText(safeZoneEnabled ? "DÉSACTIVER SAFE ZONE" : "ACTIVER SAFE ZONE");
+        if (safeZoneLabel != null) safeZoneLabel.setText(safeZoneEnabled ? "SAFE ZONE ACTIVÉE" : "SAFE ZONE DÉSACTIVÉE");
+    }
+
+    private void startSafeZoneService() {
+        Intent intent = new Intent(this, SafeZoneService.class).setAction(SafeZoneService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
+    }
+
+    private void stopSafeZoneService() {
+        Intent intent = new Intent(this, SafeZoneService.class).setAction(SafeZoneService.ACTION_STOP);
+        startService(intent);
+    }
+
+    private void sendAlert(String title, String message) {
+        runOnUiThread(() -> toast(message));
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(this, NOTIFICATION_CHANNEL)
+                    : new Notification.Builder(this);
+            b.setSmallIcon(android.R.drawable.stat_sys_warning).setContentTitle(title).setContentText(message).setAutoCancel(true).setPriority(Notification.PRIORITY_HIGH);
+            nm.notify(2026, b.build());
+            Vibrator vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (vibrator != null && vibrator.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= 26) vibrator.vibrate(VibrationEffect.createOneShot(700, VibrationEffect.DEFAULT_AMPLITUDE));
+                else vibrator.vibrate(700);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(NOTIFICATION_CHANNEL, "RUNNER Safe Zone", NotificationManager.IMPORTANCE_HIGH);
+            channel.setDescription("Alertes de proximité Bluetooth de la valise RUNNER");
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.createNotificationChannel(channel);
         }
+    }
 
-        if (fe21Button != null) {
-            fe21Button.setEnabled(
-                    fe21Characteristic != null && gatt != null
-            );
+    // ----------------------- Google Maps / phone location -----------------------
+
+    @SuppressLint("MissingPermission")
+    private void openGoogleMaps() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissionsIfNeeded();
+            toast("Autorise la localisation du téléphone puis réessaie.");
+            return;
         }
-
-        if (weighButton != null) {
-            weighButton.setEnabled(connected);
+        Location best = null;
+        try {
+            LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+            if (lm != null) {
+                Location gps = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                Location net = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                if (gps != null) best = gps;
+                if (net != null && (best == null || net.getTime() > best.getTime())) best = net;
+            }
+        } catch (Exception ignored) { }
+        Uri uri;
+        if (best != null) {
+            String q = String.format(Locale.US, "%.6f,%.6f(RUNNER - dernière position du téléphone)", best.getLatitude(), best.getLongitude());
+            uri = Uri.parse("geo:" + best.getLatitude() + "," + best.getLongitude() + "?q=" + Uri.encode(q));
+        } else {
+            uri = Uri.parse("geo:0,0?q=" + Uri.encode("RUNNER - position à enregistrer"));
         }
-
-        if (calibrateButton != null) {
-            calibrateButton.setEnabled(connected);
-        }
-
-        if (scanButton != null) {
-            scanButton.setEnabled(!connected);
+        try { startActivity(new Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.apps.maps")); }
+        catch (Exception noMaps) {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); }
+            catch (Exception e) { toast("Google Maps n'est pas disponible sur ce téléphone."); }
         }
     }
 
     private void closeGatt() {
-
         if (gatt != null) {
-
-            try {
-                gatt.disconnect();
-                gatt.close();
-            } catch (Exception ignored) {
-            }
-
+            try { gatt.disconnect(); gatt.close(); } catch (Exception ignored) { }
             gatt = null;
         }
+        commandChar = null;
+        fe21Char = null;
+        writing = false;
+        writingDescriptors = false;
+        writeQueue.clear();
     }
 
-    private void setStatus(String value) {
+    private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
 
-        currentStatus = value;
-
-        runOnUiThread(() -> {
-            if (status != null) {
-                status.setText("Ã‰TAT : " + currentStatus.toUpperCase());
-            }
-        });
-    }
-
-    private void addLog(String value) {
-
-        runOnUiThread(() -> {
-
-            logHistory.append("\n").append(value);
-
-            if (log != null) {
-                log.setText(logHistory.toString());
-            }
-        });
-    }
-
-    private String toHex(byte[] bytes) {
-
-        if (bytes == null) {
-            return "(vide)";
-        }
-
-        StringBuilder sb = new StringBuilder();
-
-        for (byte b : bytes) {
-            sb.append(String.format("%02X ", b & 0xFF));
-        }
-
-        return sb.toString().trim();
-    }
-
-    @Override
-    protected void onDestroy() {
-
+    @Override protected void onDestroy() {
         stopWeighing();
-
         handler.removeCallbacksAndMessages(null);
-
         closeGatt();
-
         super.onDestroy();
     }
 }

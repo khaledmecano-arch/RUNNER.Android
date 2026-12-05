@@ -1,49 +1,44 @@
-# RUNNER BLE Controller
+# RUNNER PLEVO — application Android indépendante
 
-A native Kotlin Android Studio project for Android 10 (API 29) and newer.
+Cette base est une application Android séparée de PLEVO. Elle n'utilise ni compte PLEVO, ni API de connexion PLEVO, ni serveur R-Guardian.
 
-## Features
-- BLE scanning and device selection
-- GATT connection and service discovery
-- Selectable writable characteristic for OPEN, UNLOCK and custom UTF-8 commands
-- Notification/indication setup using the Client Characteristic Configuration Descriptor (0x2902)
-- Timestamped TX/RX, notification, discovery and error logs
-- Chooses write-with-response when supported; otherwise write-without-response
+## Fonctions intégrées dans cette première base
 
-## Build
-1. Open this folder in Android Studio (Giraffe or newer; recent version recommended).
-2. Allow Gradle sync and install the Android SDK Platform 35 if prompted.
-3. Connect an Android phone, enable Bluetooth, then Run.
-4. Grant Bluetooth permissions. On Android 10/11, grant Location permission and enable device Location for BLE scanning.
+- Recherche et connexion BLE à la valise `RUNNER` (nom BLE ou adresse `D8:A9:8B:CF:0D:0A`).
+- Service BLE FE20 et commandes FE22.
+- Verrou BACK et verrou SIDE commandés séparément, avec lecture du masque d'état retourné par la valise.
+- Pesée et calibrage avec les commandes FE22 déjà utilisées dans le contrôleur RUNNER.
+- Lecture et écriture du code Morse à quatre chiffres.
+- Bouton SAFE ZONE local, fondé sur le RSSI Bluetooth et un seuil initial estimé à 20 m.
+- Ouverture de Google Maps avec la dernière position connue du téléphone.
+- Écrans sombres et turquoise avec visuels RUNNER issus des ressources PLEVO 4.7.0 fournies dans cette conversation.
 
-## Use
-1. Tap **Scan for devices**, select RUNNER, then tap **Connect to selected device**.
-2. Wait for service discovery.
-3. Select a writable characteristic in **Command characteristic**.
-4. Tap **Send OPEN** or **Send UNLOCK**, or enter a custom UTF-8 command.
-5. Select a notify/indicate characteristic and enable notifications to inspect device responses.
+## Protocole FE22 documenté dans les sources PLEVO 4.7.0
 
-## UUIDs seen in the supplied nRF Connect log
-Service: `0000fe20-0000-1000-8000-00805f9b34fb`
+Les commandes sont complétées à 17 octets puis encodées avec le contrôle XOR `Antilost` (paquet transmis de 18 octets).
 
-- FE21: Read, Write, Write Without Response
-- FE22: Notify, Write, Write Without Response
-- FE23: Notify, Write, Write Without Response
-- FE25: Notify, Read
-- FE27: Notify, Read, Write
-- FE28: Notify, Read, Write
-- FE29: Read
+| Action | Charge utile avant remplissage |
+|---|---|
+| Lire l'état des verrous | `01 03` |
+| Régler BACK et SIDE | `01 <BACK:0/1> <SIDE:0/1>` |
+| Démarrer la pesée | `02 00` |
+| Lecture cyclique du poids | `02 01` |
+| Calibrage | `02 02` |
+| Lire le code Morse | `0B 00` |
+| Écrire le code Morse | `0B 01 <chiffre1> <chiffre2> <chiffre3> <chiffre4>` |
 
-The app discovers characteristics dynamically and enables controls based on their actual GATT properties, rather than assuming that every device revision has identical properties.
+Le masque d'état de verrou est interprété ainsi : 0 = aucun verrou, 1 = BACK, 2 = SIDE, 3 = BACK et SIDE. Les valeurs 128/129 sont traitées comme état non confirmé.
 
-## Important protocol notes
-- The log proves that GATT writes to several FE20 characteristics were accepted, but does **not** prove that OPEN/UNLOCK performed an action.
-- The correct characteristic and command payload are not yet confirmed. Use the selectable characteristic to test only on a device you own or are authorized to operate.
-- Do not repeatedly send OPEN/UNLOCK blindly. Observe notifications and device behavior; some devices may disconnect after a valid command.
-- Android BLE operations are asynchronous. The log records Android's immediate acceptance and later GATT callbacks separately.
-- No PIN, pairing bypass, encryption bypass, or undocumented exploit is implemented.
+## Limites à connaître avant le test
 
-## Compatibility
-- minSdk 29 (Android 10)
-- targetSdk 35
-- Kotlin, no third-party runtime dependencies
+1. Le seuil 20 m est une estimation RSSI, pas une mesure métrique garantie. Il faudra le régler avec des mesures réelles dans l'environnement de la valise.
+2. Dans cette première version, la surveillance RSSI tourne tant que l'application reste active et que la connexion BLE est maintenue. La surveillance permanente après fermeture de l'application nécessitera un service Android de premier plan séparé.
+3. Google Maps ouvre la dernière position connue du téléphone. Cela ne constitue pas un GPS embarqué dans la valise. Si la valise ne possède pas de GPS et de réseau autonomes, elle ne peut pas transmettre sa position après perte du Bluetooth.
+4. Les commandes de verrou sont déduites des méthodes RUNNER du code PLEVO 4.7.0 et doivent être validées physiquement sur la valise firmware 30. L'application ne prétend pas qu'un verrou est fermé tant qu'elle n'a pas reçu un état correspondant.
+5. Le code Morse est limité aux quatre valeurs numériques exposées par les méthodes PLEVO. Les significations de chaque chiffre dépendent du firmware de la valise.
+
+## Compilation GitHub Actions
+
+Le workflow `.github/workflows/android.yml` compile `:app:assembleDebug` avec Java 17 et Gradle 8.9. L'APK est publié dans l'artifact `RUNNER-PLEVO-APK`.
+
+Package Android : `com.example.runner.plevo`.
